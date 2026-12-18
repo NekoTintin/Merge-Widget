@@ -13,6 +13,128 @@ import random
 ADDON = xbmcaddon.Addon()
 PROFILE_DIR = xbmcvfs.translatePath(ADDON.getAddonInfo("profile"))
 DATA_FILE = os.path.join(PROFILE_DIR, "groups.json")
+VIDEO_PROPERTIES = [
+	"title",
+	"originaltitle",
+	"plot",
+	"year",
+	"genre",
+	"rating",
+	"runtime",
+	"playcount",
+	"resume",
+	"tvshowid",
+	"season",
+	"episode",
+	"showtitle",
+	"art",
+	"file",
+]
+
+# Final Display
+def fetch_source_items(path: str) -> list[dict]:
+	if not path:
+		return []
+	payload = {
+		"jsonrpc": "2.0",
+		"id": 1,
+		"method": "Files.GetDirectory",
+		"params": {
+			"directory": path,
+			"media": "video",
+			"properties": VIDEO_PROPERTIES
+		}
+	}
+	try:
+		raw = xbmc.executeJSONRPC(json.dumps(payload))
+		data = json.loads(raw)
+		files = data.get("result", {}).get("files", [])
+		return files if isinstance(files, list) else []
+	except Exception as e:
+		xbmc.log(f"Error fetching source items: {e}", level=xbmc.LOGERROR)
+		return []
+
+def build_widget_entry(entry: dict) -> tuple[str, xbmcgui.ListItem, bool] | None:
+	label = entry.get("label") or entry.get("title")
+	url = entry.get("file")
+	if not label or not url:
+		return None
+
+	is_folder = entry.get("filetype") == "directory"
+	item = xbmcgui.ListItem(label=label, offscreen=True)
+
+	tag = item.getVideoInfoTag()
+	if entry.get("title"):
+		tag.setTitle(entry["title"])
+	if entry.get("originaltitle"):
+		tag.setOriginalTitle(entry["originaltitle"])
+	if entry.get("plot"):
+		tag.setPlot(entry["plot"])
+	if isinstance(entry.get("year"), int) and entry["year"] > 0:
+		tag.setYear(entry["year"])
+	if isinstance(entry.get("rating"), (int, float)) and entry["rating"] > 0:
+		tag.setRating(float(entry["rating"]))
+	if isinstance(entry.get("runtime"), int) and entry["runtime"] > 0:
+		tag.setDuration(entry["runtime"])
+	if isinstance(entry.get("season"), int) and entry["season"] >= 0:
+		tag.setSeason(entry["season"])
+	if isinstance(entry.get("episode"), int) and entry["episode"] >= 0:
+		tag.setEpisode(entry["episode"])
+	if entry.get("showtitle"):
+		tag.setTvShowTitle(entry["showtitle"])
+	if isinstance(entry.get("playcount"), int):
+		tag.setPlaycount(entry["playcount"])
+
+	genres = entry.get("genre")
+	if isinstance(genres, list) and genres:
+		tag.setGenres(genres)
+
+	resume = entry.get("resume")
+	if isinstance(resume, dict) and resume.get("position") and resume.get("total"):
+		tag.setResumePoint(float(resume["position"]), float(resume["total"]))
+
+	art = entry.get("art")
+	if isinstance(art, dict) and art:
+		clean_art = {k: v for k, v in art.items() if isinstance(v, str) and v}
+		if clean_art:
+			item.setArt(clean_art)
+
+	if not is_folder:
+		item.setProperty("IsPlayable", "true")
+
+	return url, item, is_folder
+
+def open_widget(handle: int, gp: dict) -> None:
+	sources = gp.get("items", [])
+	sort_mode = gp.get("sort", "linear")
+
+	collected: list[tuple[str, xbmcgui.ListItem, bool]] = []
+	seen_urls: set[str] = set()
+
+	for src in sources:
+		for raw_entry in fetch_source_items(src):
+			built = build_widget_entry(raw_entry)
+			if not built:
+				continue
+			url, item, is_folder = built
+			if url in seen_urls:
+				continue
+			seen_urls.add(url)
+			collected.append((url, item, is_folder))
+
+	if sort_mode == "random":
+		random.shuffle(collected)
+
+	for url, item, is_folder in collected:
+		xbmcplugin.addDirectoryItem(
+			handle=handle,
+			url=url,
+			listitem=item,
+			isFolder=is_folder,
+		)
+
+	xbmcplugin.setContent(handle, "videos")
+	xbmcplugin.endOfDirectory(handle, succeeded=True, cacheToDisc=False)
 
 # Helper Functions
 def get_params(string: str) -> dict[str, str]:
@@ -58,8 +180,6 @@ def next_group_id(data: list[dict]) -> str:
 
 # Menus
 def show_main_menu(handle: int, base_url: str, data: dict) -> None:
-	dialog = xbmcgui.Dialog()
-
 	new_item = xbmcgui.ListItem(label="+ New Group", offscreen=True)
 	xbmcplugin.addDirectoryItem(
 		handle=handle,
@@ -275,8 +395,12 @@ def main() -> None:
 			xbmcgui.Dialog().notification("Error", "Group not found", xbmcgui.NOTIFICATION_ERROR)
 			xbmcplugin.endOfDirectory(handle, succeeded=False, updateListing=False, cacheToDisc=False)
 	elif action == "open_widget":
-		xbmcplugin.setContent(handle, "videos")
-		xbmcplugin.endOfDirectory(handle, succeeded=True)
+		gp = find_group(data, params.get("gid", ""))
+		if gp:
+			open_widget(handle, gp)
+		else:
+			xbmcgui.Dialog().notification("Error", "Group not found", xbmcgui.NOTIFICATION_ERROR)
+			xbmcplugin.endOfDirectory(handle, succeeded=False, updateListing=False, cacheToDisc=False)
 	else:
 		show_main_menu(handle, base_url, data)
 
