@@ -104,6 +104,82 @@ def build_widget_entry(entry: dict) -> tuple[str, xbmcgui.ListItem, bool] | None
 
 	return url, item, is_folder
 
+def fetch_addons() -> list[dict]:
+	payload = {
+		"jsonrpc": "2.0",
+		"id": 1,
+		"method": "Addons.GetAddons",
+		"params": {
+			"enabled": True,
+			"properties": ["name"],
+		},
+	}
+	try:
+		raw = xbmc.executeJSONRPC(json.dumps(payload))
+		data = json.loads(raw)
+		addons = data.get("result", {}).get("addons", [])
+		return addons if isinstance(addons, list) else []
+	except Exception as e:
+		xbmc.log(f"[mergewidget] Error fetching addons: {e}", level=xbmc.LOGERROR)
+		return []
+
+
+def browse_plugin_path() -> str:
+	dialog = xbmcgui.Dialog()
+	addons = fetch_addons()
+	if not addons:
+		return ""
+
+	labels = [f"{a.get('name') or a.get('addonid')} ({a.get('addonid')})" for a in addons]
+	sel = dialog.select("Choose an Add-on", labels)
+	if sel < 0:
+		return ""
+
+	current_url = f"plugin://{addons[sel]['addonid']}/"
+	history: list[str] = []
+
+	while True:
+		payload = {
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "Files.GetDirectory",
+			"params": {
+				"directory": current_url,
+				"media": "video",
+			},
+		}
+		try:
+			raw = xbmc.executeJSONRPC(json.dumps(payload))
+			entries = json.loads(raw).get("result", {}).get("files", [])
+		except Exception as e:
+			xbmc.log(f"[mergewidget] Error browsing '{current_url}': {e}", level=xbmc.LOGERROR)
+			entries = []
+
+		dirs = [e for e in entries if e.get("filetype") == "directory" and e.get("file")]
+
+		options = [f"[OK] Use this source ({current_url})"]
+		if history:
+			options.append(".. (Back)")
+		for d in dirs:
+			options.append(f"[Folder] {d.get('label') or d.get('file')}")
+
+		choice = dialog.select(current_url, options)
+		if choice < 0:
+			return ""
+		if choice == 0:
+			return current_url
+
+		offset = 1
+		if history:
+			if choice == 1:
+				current_url = history.pop()
+				continue
+			offset = 2
+
+		picked_dir = dirs[choice - offset]
+		history.append(current_url)
+		current_url = picked_dir["file"]
+
 def open_widget(handle: int, gp: dict) -> None:
 	sources = gp.get("items", [])
 	sort_mode = gp.get("sort", "linear")
@@ -288,7 +364,7 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 		modes = ["linear", "random"]
 		current_idx = 0 if gp.get("sort") == "linear" else 1
 		chosen = dialog.select("Select Sort Mode", ["Linear (1 + 2 + ...)", "Random"], preselect=current_idx)
-		if chosen in (0, 1):
+		if chosen in (0, 1) and modes[chosen] != gp.get("sort"):
 			gp["sort"] = modes[chosen]
 			changed = True
 		if changed:
@@ -304,7 +380,7 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 		items = gp.get("items", [])
 		if 0 <= idx < len(items):
 			new_src = dialog.input("Edit Source Path or URL", defaultt=items[idx], type=xbmcgui.INPUT_ALPHANUM)
-			if new_src:
+			if new_src and new_src.strip() and new_src.strip() != items[idx]:
 				items[idx] = new_src.strip()
 				save_data(data)
 				xbmc.executebuiltin("Container.Refresh")
@@ -318,12 +394,12 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 		return True
 
 	if action == "add_item" and gp:
-		choice = dialog.select("Add Source", ["Manuel Entry", "Select Folder"])
+		choice = dialog.select("Add Source", ["Manuel Entry", "Browse Add-ons"])
 		target = ""
 		if choice == 0:
 			target = dialog.input("Enter Source Path or URL", type=xbmcgui.INPUT_ALPHANUM)
 		elif choice == 1:
-			target = xbmcgui.Dialog().browse(0, "Select Folder", "files").strip()
+			target = browse_plugin_path().strip()
 		if target:
 			gp.setdefault("items", []).append(target)
 			save_data(data)
