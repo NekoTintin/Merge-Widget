@@ -2,17 +2,20 @@ import sys
 import os
 from urllib.parse import parse_qsl, urlencode
 import json
+import random
 import xbmc
 import xbmcaddon
 import xbmcplugin
 import xbmcvfs
 import xbmcgui
-import random
 
 # Constants
 ADDON = xbmcaddon.Addon()
+ADDON_ID = ADDON.getAddonInfo("id")
 PROFILE_DIR = xbmcvfs.translatePath(ADDON.getAddonInfo("profile"))
 DATA_FILE = os.path.join(PROFILE_DIR, "groups.json")
+DATA_TMP_FILE = os.path.join(PROFILE_DIR, "groups.json.tmp")
+
 VIDEO_PROPERTIES = [
 	"title",
 	"originaltitle",
@@ -31,28 +34,69 @@ VIDEO_PROPERTIES = [
 	"file",
 ]
 
-# Final Display
-def fetch_source_items(path: str) -> list[dict]:
-	if not path:
-		return []
+# Logging & Plugin Helpers
+def log(msg: str, level: int = xbmc.LOGINFO) -> None:
+	xbmc.log(f"[{ADDON_ID}] {msg}", level=level)
+
+
+def safe_end_of_directory(handle: int, succeeded: bool = True, cache_to_disc: bool = True) -> None:
+	if handle >= 0:
+		xbmcplugin.endOfDirectory(
+			handle,
+			succeeded=succeeded,
+			updateListing=False,
+			cacheToDisc=cache_to_disc,
+		)
+
+
+def get_params(string: str) -> dict[str, str]:
+	return dict(parse_qsl(string.lstrip("?")))
+
+
+def build_url(base_url: str, **params: str) -> str:
+	return f"{base_url}?{urlencode(params)}"
+
+
+# JSON-RPC Helpers
+def jsonrpc_call(method: str, params: dict) -> dict | None:
 	payload = {
 		"jsonrpc": "2.0",
 		"id": 1,
-		"method": "Files.GetDirectory",
-		"params": {
-			"directory": path,
-			"media": "video",
-			"properties": VIDEO_PROPERTIES
-		}
+		"method": method,
+		"params": params,
 	}
 	try:
 		raw = xbmc.executeJSONRPC(json.dumps(payload))
 		data = json.loads(raw)
-		files = data.get("result", {}).get("files", [])
-		return files if isinstance(files, list) else []
+		if not isinstance(data, dict):
+			return None
+		if "error" in data:
+			log(f"JSON-RPC error on {method}: {data['error']}", xbmc.LOGERROR)
+			return None
+		result = data.get("result")
+		return result if isinstance(result, dict) else None
 	except Exception as e:
-		xbmc.log(f"Error fetching source items: {e}", level=xbmc.LOGERROR)
+		log(f"JSON-RPC exception on {method}: {e}", xbmc.LOGERROR)
+		return None
+
+
+# Final Display
+def fetch_source_items(path: str) -> list[dict]:
+	if not path:
 		return []
+	result = jsonrpc_call(
+		"Files.GetDirectory",
+		{
+			"directory": path,
+			"media": "video",
+			"properties": VIDEO_PROPERTIES,
+		},
+	)
+	if not result:
+		return []
+	files = result.get("files", [])
+	return files if isinstance(files, list) else []
+
 
 def build_widget_entry(entry: dict) -> tuple[str, xbmcgui.ListItem, bool] | None:
 	label = entry.get("label") or entry.get("title")
@@ -104,24 +148,19 @@ def build_widget_entry(entry: dict) -> tuple[str, xbmcgui.ListItem, bool] | None
 
 	return url, item, is_folder
 
+
 def fetch_addons() -> list[dict]:
-	payload = {
-		"jsonrpc": "2.0",
-		"id": 1,
-		"method": "Addons.GetAddons",
-		"params": {
+	result = jsonrpc_call(
+		"Addons.GetAddons",
+		{
 			"enabled": True,
 			"properties": ["name"],
 		},
-	}
-	try:
-		raw = xbmc.executeJSONRPC(json.dumps(payload))
-		data = json.loads(raw)
-		addons = data.get("result", {}).get("addons", [])
-		return addons if isinstance(addons, list) else []
-	except Exception as e:
-		xbmc.log(f"[mergewidget] Error fetching addons: {e}", level=xbmc.LOGERROR)
+	)
+	if not result:
 		return []
+	addons = result.get("addons", [])
+	return [a for a in addons if isinstance(a, dict) and a.get("addonid")]
 
 
 def browse_plugin_path() -> str:
@@ -130,32 +169,28 @@ def browse_plugin_path() -> str:
 	if not addons:
 		return ""
 
-	labels = [f"{a.get('name') or a.get('addonid')} ({a.get('addonid')})" for a in addons]
+	labels = [f"{a.get('name') or a['addonid']} ({a['addonid']})" for a in addons]
 	sel = dialog.select("Choose an Add-on", labels)
 	if sel < 0:
 		return ""
 
 	current_url = f"plugin://{addons[sel]['addonid']}/"
 	history: list[str] = []
+	monitor = xbmc.Monitor()
 
-	while True:
-		payload = {
-			"jsonrpc": "2.0",
-			"id": 1,
-			"method": "Files.GetDirectory",
-			"params": {
+	while not monitor.abortRequested():
+		result = jsonrpc_call(
+			"Files.GetDirectory",
+			{
 				"directory": current_url,
 				"media": "video",
 			},
-		}
-		try:
-			raw = xbmc.executeJSONRPC(json.dumps(payload))
-			entries = json.loads(raw).get("result", {}).get("files", [])
-		except Exception as e:
-			xbmc.log(f"[mergewidget] Error browsing '{current_url}': {e}", level=xbmc.LOGERROR)
+		)
+		entries = result.get("files", []) if result else []
+		if not isinstance(entries, list):
 			entries = []
 
-		dirs = [e for e in entries if e.get("filetype") == "directory" and e.get("file")]
+		dirs = [e for e in entries if isinstance(e, dict) and e.get("filetype") == "directory" and e.get("file")]
 
 		options = [f"[OK] Use this source ({current_url})"]
 		if history:
@@ -180,15 +215,33 @@ def browse_plugin_path() -> str:
 		history.append(current_url)
 		current_url = picked_dir["file"]
 
+	return ""
+
+
 def open_widget(handle: int, gp: dict) -> None:
+	monitor = xbmc.Monitor()
 	sources = gp.get("items", [])
 	sort_mode = gp.get("sort", "linear")
+
+	log(f"open_widget start handle={handle} gid={gp.get('id')} sources={len(sources)}")
 
 	collected: list[tuple[str, xbmcgui.ListItem, bool]] = []
 	seen_urls: set[str] = set()
 
 	for src in sources:
+		if monitor.abortRequested():
+			log(f"open_widget aborted handle={handle}")
+			safe_end_of_directory(handle, succeeded=False, cache_to_disc=False)
+			return
+
 		for raw_entry in fetch_source_items(src):
+			if monitor.abortRequested():
+				log(f"open_widget aborted mid-source handle={handle}")
+				safe_end_of_directory(handle, succeeded=False, cache_to_disc=False)
+				return
+
+			if not isinstance(raw_entry, dict):
+				continue
 			built = build_widget_entry(raw_entry)
 			if not built:
 				continue
@@ -210,14 +263,9 @@ def open_widget(handle: int, gp: dict) -> None:
 		)
 
 	xbmcplugin.setContent(handle, "videos")
-	xbmcplugin.endOfDirectory(handle, succeeded=True, cacheToDisc=False)
+	safe_end_of_directory(handle, succeeded=True, cache_to_disc=False)
+	log(f"open_widget end handle={handle} gid={gp.get('id')} items={len(collected)}")
 
-# Helper Functions
-def get_params(string: str) -> dict[str, str]:
-	return dict(parse_qsl(string.lstrip('?')))
-
-def build_url(base_url: str, **params: str) -> str:
-	return f"{base_url}?{urlencode(params)}"
 
 # Data Management
 def load_data() -> dict:
@@ -227,18 +275,28 @@ def load_data() -> dict:
 		with xbmcvfs.File(DATA_FILE, "r") as f:
 			content = f.read()
 		data = json.loads(content) if content else {"groups": []}
-		if not isinstance(data.get("groups"), list):
+		if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
 			return {"groups": []}
 		return data
 	except Exception as e:
-		xbmc.log(f"Error loading data: {e}", level=xbmc.LOGERROR)
+		log(f"Error loading data: {e}", xbmc.LOGERROR)
 		return {"groups": []}
 
-def save_data(data: dict) -> None:
-	if not xbmcvfs.exists(PROFILE_DIR):
-		xbmcvfs.mkdirs(PROFILE_DIR)
-	with xbmcvfs.File(DATA_FILE, "w") as f:
-		f.write(json.dumps(data, indent=2, ensure_ascii=False))
+
+def save_data(data: dict) -> bool:
+	try:
+		if not xbmcvfs.exists(PROFILE_DIR):
+			xbmcvfs.mkdirs(PROFILE_DIR)
+		payload = json.dumps(data, indent=2, ensure_ascii=False)
+		with xbmcvfs.File(DATA_TMP_FILE, "w") as f:
+			f.write(payload)
+		if xbmcvfs.exists(DATA_FILE):
+			xbmcvfs.delete(DATA_FILE)
+		return xbmcvfs.rename(DATA_TMP_FILE, DATA_FILE)
+	except Exception as e:
+		log(f"Error saving data: {e}", xbmc.LOGERROR)
+		return False
+
 
 # Group Management
 def find_group(data: dict, gid: str) -> dict | None:
@@ -247,12 +305,14 @@ def find_group(data: dict, gid: str) -> dict | None:
 			return gp
 	return None
 
-def next_group_id(data: list[dict]) -> str:
-	exist = {gp["id"] for gp in data}
+
+def next_group_id(groups: list[dict]) -> str:
+	exist = {gp.get("id") for gp in groups if isinstance(gp, dict)}
 	idx = len(exist) + 1
 	while f"group{idx}" in exist:
 		idx += 1
 	return f"group{idx}"
+
 
 # Menus
 def show_main_menu(handle: int, base_url: str, data: dict) -> None:
@@ -261,10 +321,9 @@ def show_main_menu(handle: int, base_url: str, data: dict) -> None:
 		handle=handle,
 		url=build_url(base_url, action="create_group"),
 		listitem=new_item,
-		isFolder=False
+		isFolder=False,
 	)
 
-	# List existing groups
 	for gp in data["groups"]:
 		gid = gp["id"]
 		name = gp.get("name", gid)
@@ -275,17 +334,18 @@ def show_main_menu(handle: int, base_url: str, data: dict) -> None:
 		item = xbmcgui.ListItem(label=label, offscreen=True)
 		item.addContextMenuItems([
 			("Edit", f"RunPlugin({build_url(base_url, action='edit_group', gid=gid)})"),
-			("Delete", f"RunPlugin({build_url(base_url, action='delete_group', gid=gid)})")
+			("Delete", f"RunPlugin({build_url(base_url, action='delete_group', gid=gid)})"),
 		])
 
 		xbmcplugin.addDirectoryItem(
 			handle=handle,
 			url=build_url(base_url, action="group_menu", gid=gid),
 			listitem=item,
-			isFolder=True
+			isFolder=True,
 		)
 
-	xbmcplugin.endOfDirectory(handle, succeeded=True)
+	safe_end_of_directory(handle, succeeded=True, cache_to_disc=False)
+
 
 def show_group_menu(handle: int, base_url: str, gp: dict) -> None:
 	gid = gp["id"]
@@ -301,9 +361,10 @@ def show_group_menu(handle: int, base_url: str, gp: dict) -> None:
 			handle=handle,
 			url=build_url(base_url, action=action, gid=gid),
 			listitem=item,
-			isFolder=is_folder
+			isFolder=is_folder,
 		)
-	xbmcplugin.endOfDirectory(handle, succeeded=True)
+	safe_end_of_directory(handle, succeeded=True, cache_to_disc=False)
+
 
 def show_manage_items(handle: int, base_url: str, gp: dict) -> None:
 	gid = gp["id"]
@@ -314,7 +375,7 @@ def show_manage_items(handle: int, base_url: str, gp: dict) -> None:
 		handle=handle,
 		url=build_url(base_url, action="add_item", gid=gid),
 		listitem=new_item,
-		isFolder=False
+		isFolder=False,
 	)
 
 	for idx, src in enumerate(items):
@@ -322,19 +383,20 @@ def show_manage_items(handle: int, base_url: str, gp: dict) -> None:
 		item.addContextMenuItems([
 			("Move Up", f"RunPlugin({build_url(base_url, action='move_item', gid=gid, idx=str(idx), direction='up')})"),
 			("Move Down", f"RunPlugin({build_url(base_url, action='move_item', gid=gid, idx=str(idx), direction='down')})"),
-			("Delete", f"RunPlugin({build_url(base_url, action='delete_item', gid=gid, idx=str(idx))})")
+			("Delete", f"RunPlugin({build_url(base_url, action='delete_item', gid=gid, idx=str(idx))})"),
 		])
 		xbmcplugin.addDirectoryItem(
 			handle=handle,
 			url=build_url(base_url, action="edit_item", gid=gid, idx=str(idx)),
 			listitem=item,
-			isFolder=False
+			isFolder=False,
 		)
 
-	xbmcplugin.endOfDirectory(handle, succeeded=True)
+	safe_end_of_directory(handle, succeeded=True, cache_to_disc=False)
 
-# Handle Actions
-def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
+
+# Handle Actions (returns tuple: (handled, builtin_to_run))
+def handle_action(action: str, params: dict[str, str], data: dict) -> tuple[bool, str | None]:
 	dialog = xbmcgui.Dialog()
 	gid = params.get("gid", "")
 
@@ -345,15 +407,15 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 				"id": next_group_id(data["groups"]),
 				"name": name.strip(),
 				"sort": "linear",
-				"items": []
+				"items": [],
 			})
-			save_data(data)
-			xbmc.executebuiltin("Container.Refresh")
-		return True
+			if save_data(data):
+				return True, "Container.Refresh"
+		return True, None
 
 	gp = find_group(data, gid)
 	if gid and not gp:
-		return True
+		return True, None
 
 	if action == "edit_group" and gp:
 		changed = False
@@ -367,10 +429,9 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 		if chosen in (0, 1) and modes[chosen] != gp.get("sort"):
 			gp["sort"] = modes[chosen]
 			changed = True
-		if changed:
-			save_data(data)
-			xbmc.executebuiltin("Container.Refresh")
-		return True
+		if changed and save_data(data):
+			return True, "Container.Refresh"
+		return True, None
 
 	if action == "edit_item" and gp:
 		try:
@@ -382,19 +443,19 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 			new_src = dialog.input("Edit Source Path or URL", defaultt=items[idx], type=xbmcgui.INPUT_ALPHANUM)
 			if new_src and new_src.strip() and new_src.strip() != items[idx]:
 				items[idx] = new_src.strip()
-				save_data(data)
-				xbmc.executebuiltin("Container.Refresh")
-		return True
+				if save_data(data):
+					return True, "Container.Refresh"
+		return True, None
 
 	if action == "delete_group" and gp:
 		if dialog.yesno("Confirm Deletion", f"Are you sure you want to delete group '{gp.get('name', gid)}'?"):
 			data["groups"] = [g for g in data["groups"] if g["id"] != gid]
-			save_data(data)
-			xbmc.executebuiltin("Container.Update(plugin://plugin.program.mergewidget/,replace)")
-		return True
+			if save_data(data):
+				return True, f"Container.Update(plugin://{ADDON_ID}/,replace)"
+		return True, None
 
 	if action == "add_item" and gp:
-		choice = dialog.select("Add Source", ["Manuel Entry", "Browse Add-ons"])
+		choice = dialog.select("Add Source", ["Manual Entry", "Browse Add-ons"])
 		target = ""
 		if choice == 0:
 			target = dialog.input("Enter Source Path or URL", type=xbmcgui.INPUT_ALPHANUM)
@@ -402,9 +463,9 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 			target = browse_plugin_path().strip()
 		if target:
 			gp.setdefault("items", []).append(target)
-			save_data(data)
-			xbmc.executebuiltin("Container.Refresh")
-		return True
+			if save_data(data):
+				return True, "Container.Refresh"
+		return True, None
 
 	if action in ("item_actions", "move_item", "delete_item") and gp:
 		items = gp.get("items", [])
@@ -413,7 +474,7 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 		except ValueError:
 			idx = -1
 		if idx < 0 or idx >= len(items):
-			return True
+			return True, None
 
 		move_dir = params.get("direction", "")
 		if action == "item_actions":
@@ -425,25 +486,26 @@ def handle_action(action: str, params: dict[str, str], data: dict) -> bool:
 			elif act == 2:
 				action = "delete_item"
 			else:
-				return True
+				return True, None
 
 		if action == "move_item":
 			if move_dir == "up" and idx > 0:
 				items[idx - 1], items[idx] = items[idx], items[idx - 1]
-				save_data(data)
-				xbmc.executebuiltin("Container.Refresh")
+				if save_data(data):
+					return True, "Container.Refresh"
 			elif move_dir == "down" and idx < len(items) - 1:
 				items[idx + 1], items[idx] = items[idx], items[idx + 1]
-				save_data(data)
-				xbmc.executebuiltin("Container.Refresh")
+				if save_data(data):
+					return True, "Container.Refresh"
 		elif action == "delete_item":
 			if dialog.yesno("Confirm Deletion", f"Are you sure you want to delete '{items[idx]}'?"):
 				items.pop(idx)
-				save_data(data)
-				xbmc.executebuiltin("Container.Refresh")
-		return True
+				if save_data(data):
+					return True, "Container.Refresh"
+		return True, None
 
-	return False
+	return False, None
+
 
 def main() -> None:
 	base_url = sys.argv[0]
@@ -452,8 +514,14 @@ def main() -> None:
 	action = params.get("action", "main")
 	data = load_data()
 
-	if handle_action(action, params, data):
-		xbmcplugin.endOfDirectory(handle, succeeded=False, updateListing=False, cacheToDisc=False)
+	log(f"main start handle={handle} action={action} gid={params.get('gid', '')}")
+
+	handled, builtin = handle_action(action, params, data)
+	if handled:
+		safe_end_of_directory(handle, succeeded=True, cache_to_disc=False)
+		if builtin:
+			xbmc.executebuiltin(builtin)
+		log(f"main end action={action} handle={handle} builtin={builtin}")
 		return
 
 	if action == "group_menu":
@@ -462,23 +530,26 @@ def main() -> None:
 			show_group_menu(handle, base_url, gp)
 		else:
 			xbmcgui.Dialog().notification("Error", "Group not found", xbmcgui.NOTIFICATION_ERROR)
-			xbmcplugin.endOfDirectory(handle, succeeded=False, updateListing=False, cacheToDisc=False)
+			safe_end_of_directory(handle, succeeded=False, cache_to_disc=False)
 	elif action == "manage_items":
 		gp = find_group(data, params.get("gid", ""))
 		if gp:
 			show_manage_items(handle, base_url, gp)
 		else:
 			xbmcgui.Dialog().notification("Error", "Group not found", xbmcgui.NOTIFICATION_ERROR)
-			xbmcplugin.endOfDirectory(handle, succeeded=False, updateListing=False, cacheToDisc=False)
+			safe_end_of_directory(handle, succeeded=False, cache_to_disc=False)
 	elif action == "open_widget":
 		gp = find_group(data, params.get("gid", ""))
 		if gp:
 			open_widget(handle, gp)
 		else:
 			xbmcgui.Dialog().notification("Error", "Group not found", xbmcgui.NOTIFICATION_ERROR)
-			xbmcplugin.endOfDirectory(handle, succeeded=False, updateListing=False, cacheToDisc=False)
+			safe_end_of_directory(handle, succeeded=False, cache_to_disc=False)
 	else:
 		show_main_menu(handle, base_url, data)
+
+	log(f"main end view={action} handle={handle}")
+
 
 if __name__ == "__main__":
 	main()
